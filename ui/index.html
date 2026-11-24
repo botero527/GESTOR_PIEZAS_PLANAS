@@ -55,6 +55,9 @@
       <div class="step-dot" data-dot="tabla"><span class="dot-num">4</span><label>Lites</label></div>
       <div class="step-line"></div>
       <div class="step-dot" data-dot="accesorio"><span class="dot-num">5</span><label>PC / AL</label></div>
+      <!-- Solo si el dibujo trae PHANTOM (arte automático) -->
+      <div class="step-line hide" id="line-arte"></div>
+      <div class="step-dot hide" data-dot="arte"><span class="dot-num">6</span><label>Arte</label></div>
     </div>
 
     <button class="btn-back" id="btn-back">&larr; Atrás</button>
@@ -74,6 +77,8 @@
           <button class="btn btn-secundario btn-block" id="btn-refresh-docs">
             <span class="btn-icon">&#8635;</span> Actualizar lista
           </button>
+
+          <div class="nombre-preview preview-error hide" id="file-error"></div>
 
           <button class="btn btn-primario btn-block btn-cta" id="btn-file-next" disabled>
             Continuar &rarr;
@@ -176,6 +181,7 @@
         <div class="card card-tabla">
           <h2>Tabla de lites</h2>
           <p class="sub">Llena cada fila. La compensación se calcula sola apenas hay tipo + espesor.</p>
+          <p class="sub notch-aviso hide" id="notch-aviso">&#9986; Este dibujo trae layer <b>NOTCH</b>: los lites con Notch salen dos veces, normal y con notch (archivo <b>MAQ…</b>).</p>
 
           <div class="tabla-wrap">
             <table id="tabla-lites">
@@ -228,26 +234,117 @@
           <div class="hide" id="accesorio-pc-cantidad">
             <label class="field-label" for="in-cantidad-pc">Cantidad de PC</label>
             <input type="number" id="in-cantidad-pc" class="field-input" min="1" step="1" value="1" />
-            <p class="sub">PC_1 lleva el offset más grande, bajando de a 1&nbsp;mm hasta 4&nbsp;mm en el último.</p>
+            <p class="sub">PC_1 lleva el offset más grande, bajando de a 1&nbsp;mm hasta 4&nbsp;mm en el último. Con más de 1, cada PC sale en su propio archivo (PC1, PC2…).</p>
           </div>
 
-          <!-- PU: pregunta independiente de PC/AL/PC+AL, siempre visible en este paso -->
-          <div id="accesorio-pu-pregunta">
-            <label class="field-label">¿También crea PU?</label>
-            <p class="sub">PU = 10&nbsp;mm hacia afuera de TECOFLEX (o del OFFSET si no hay tecoflex, o del PERIMETRO si no hay ninguno de los dos).</p>
+          <!-- Solo si el dibujo trae layer NOTCH -->
+          <div class="hide" id="accesorio-notch">
+            <label class="field-label">¿PC / AL llevan notch?</label>
+            <p class="sub">Si sí, salen <b>solo</b> el PC con notch (<b>UQ…</b>) y la TAPA con notch (<b>MAQ…</b>, mismo tamaño que la normal). Si no, solo los normales. PU nunca lleva notch.</p>
             <div class="choice-row">
-              <button class="choice-btn choice-yes" id="btn-pu-si">
+              <button class="choice-btn choice-yes" id="btn-notch-acc-si">
                 <span class="choice-icon">&#10003;</span>
-                <span class="choice-label">Sí crea PU</span>
+                <span class="choice-label">Sí lleva notch</span>
               </button>
-              <button class="choice-btn choice-no" id="btn-pu-no">
+              <button class="choice-btn choice-no" id="btn-notch-acc-no">
                 <span class="choice-icon">&#10005;</span>
-                <span class="choice-label">No crea PU</span>
+                <span class="choice-label">No lleva notch</span>
               </button>
             </div>
           </div>
 
+          <!-- Solo si el dibujo trae gunport (layer GLU… / GUN…) -->
+          <div class="hide" id="accesorio-gunport">
+            <label class="field-label">¿El gunport lleva tecoflex?</label>
+            <p class="sub">Si sí, el hueco se toma 3&nbsp;mm más grande y todo sale de ahí. Va en todos los archivos:
+               lites igual, PC +1, TAPA −1 (AL −2), PU −10.</p>
+            <div class="choice-row">
+              <button class="choice-btn choice-yes" id="btn-glu-si">
+                <span class="choice-icon">&#10003;</span>
+                <span class="choice-label">Sí lleva tecoflex</span>
+              </button>
+              <button class="choice-btn choice-no" id="btn-glu-no">
+                <span class="choice-icon">&#10005;</span>
+                <span class="choice-label">No lleva</span>
+              </button>
+            </div>
+          </div>
+
+          <p class="sub">PU sale siempre: 10&nbsp;mm hacia afuera de TECOFLEX (o del OFFSET, o del PERIMETRO).</p>
+
           <button class="btn btn-primario btn-block btn-cta" id="btn-procesar" disabled>
+            &#9881; Procesar
+          </button>
+        </div>
+      </section>
+
+      <!-- Paso: arte y cajetín (solo si el dibujo trae PHANTOM) -->
+      <section class="step step-wide" data-step="arte">
+        <div class="card card-tabla">
+          <h2>Arte automático y cajetín</h2>
+          <p class="sub notch-aviso" id="arte-resumen"></p>
+
+          <!-- Asignación de vitro / malla: mismos números y tablas que la app de artes -->
+          <div class="asig-box" id="asig-box">
+            <div class="asig-titulo">&#127919; Vitro y malla <span class="sub">— se asignan de la misma base que la app de artes, sin repetidos</span></div>
+            <div class="asig-fila" id="asig-form">
+              <div>
+                <label class="field-sublabel">Tipo de malla</label>
+                <div class="seg" id="asig-tipo">
+                  <button type="button" class="seg-btn selected" data-tipo="G">Grande <small>A-xxxxx</small></button>
+                  <button type="button" class="seg-btn" data-tipo="P">Pequeña <small>número</small></button>
+                </div>
+              </div>
+              <div>
+                <label class="field-sublabel" for="asig-n-mallas">Mallas</label>
+                <input type="number" id="asig-n-mallas" class="field-input asig-num" min="0" max="20" step="1" value="1" />
+              </div>
+              <div>
+                <label class="field-sublabel" for="asig-n-vitros">Vitros</label>
+                <input type="number" id="asig-n-vitros" class="field-input asig-num" min="0" max="20" step="1" value="1" />
+              </div>
+              <button type="button" class="btn btn-primario" id="btn-asignar">Asignar</button>
+            </div>
+            <div class="asig-resultado hide" id="asig-resultado">
+              <div class="asig-codigos" id="asig-codigos"></div>
+              <button type="button" class="btn btn-secundario" id="btn-asig-cambiar">Cambiar</button>
+            </div>
+            <div class="asig-nota" id="asig-nota">Los números quedan reservados al asignar y se confirman cuando el arte queda guardado. Si cambias o sales, se liberan.</div>
+          </div>
+
+          <div class="cajetin-grid" id="cajetin-grid">
+            <div><label class="field-sublabel" for="caj-DIBUJO">Dibujo *</label>
+              <input type="text" id="caj-DIBUJO" data-campo="DIBUJO" class="field-input" placeholder="Quién dibujó" /></div>
+            <div><label class="field-sublabel" for="caj-VEHICULO">Vehículo *</label>
+              <input type="text" id="caj-VEHICULO" data-campo="VEHICULO" class="field-input" placeholder="Ej. FORD EXPEDITION 2025" /></div>
+            <div><label class="field-sublabel" for="caj-MODELO">Modelo / año <span class="auto-tag">auto</span></label>
+              <input type="text" id="caj-MODELO" data-campo="MODELO" class="field-input" /></div>
+            <div><label class="field-sublabel" for="caj-CODPLANO">Código de plano <span class="auto-tag">auto</span></label>
+              <input type="text" id="caj-CODPLANO" data-campo="COD PLANO" class="field-input" /></div>
+            <div><label class="field-sublabel" for="caj-NAGS">NAGS <span class="auto-tag">auto</span></label>
+              <input type="text" id="caj-NAGS" data-campo="NAGS" class="field-input" /></div>
+            <div><label class="field-sublabel" for="caj-VERSION">Versión <span class="auto-tag">auto</span></label>
+              <input type="text" id="caj-VERSION" data-campo="VERSION" class="field-input" /></div>
+            <div><label class="field-sublabel" for="caj-PIEZA">Pieza <span class="auto-tag">auto</span></label>
+              <input type="text" id="caj-PIEZA" data-campo="PIEZA" class="field-input" /></div>
+            <div><label class="field-sublabel" for="caj-FECHA">Fecha <span class="auto-tag">auto</span></label>
+              <input type="text" id="caj-FECHA" data-campo="FECHA" class="field-input" /></div>
+            <div><label class="field-sublabel" for="caj-VITRO">Vitro</label>
+              <input type="text" id="caj-VITRO" data-campo="VITRO" class="field-input" placeholder="T-xxxxx" /></div>
+            <div><label class="field-sublabel" for="caj-MALLA">Malla</label>
+              <input type="text" id="caj-MALLA" data-campo="MALLA" class="field-input" placeholder="A-xxxxx o número" /></div>
+            <div><label class="field-sublabel" for="caj-REVISADO">Revisado por</label>
+              <input type="text" id="caj-REVISADO" data-campo="REVISADO" class="field-input" /></div>
+            <div><label class="field-sublabel" for="caj-VISTA">Vista</label>
+              <input type="text" id="caj-VISTA" data-campo="VISTA" class="field-input" /></div>
+            <div><label class="field-sublabel" for="caj-MEDIDAS">Medidas</label>
+              <input type="text" id="caj-MEDIDAS" data-campo="MEDIDAS" class="field-input" /></div>
+            <div><label class="field-sublabel" for="caj-ESCALA">Escala</label>
+              <input type="text" id="caj-ESCALA" data-campo="ESCALA" class="field-input" /></div>
+          </div>
+          <p class="sub">Si no asignas vitro/malla, puedes escribirlos a mano; vacíos, el cajetín conserva el texto de la plantilla y sale un aviso. Para anular algo ya asignado: app de artes → Gestión BD.</p>
+
+          <button class="btn btn-primario btn-block btn-cta" id="btn-arte-procesar">
             &#9881; Procesar
           </button>
         </div>
@@ -297,11 +394,24 @@
                 <span class="resultado-label">Archivo PU</span>
                 <span class="resultado-value" id="res-pu"></span>
               </div>
+              <div class="resultado-row hide" id="res-arte-row">
+                <span class="resultado-label">Arte</span>
+                <span class="resultado-value" id="res-arte"></span>
+              </div>
+              <div class="resultado-row hide" id="res-asig-row">
+                <span class="resultado-label">Vitro / malla asignados</span>
+                <span class="resultado-value" id="res-asig"></span>
+              </div>
             </div>
 
             <div class="resultado-block">
               <div class="resultado-block-title">Archivos por lite</div>
               <div id="res-lites-list" class="res-lites-list"></div>
+            </div>
+
+            <div class="resultado-block hide" id="res-notch-block">
+              <div class="resultado-block-title">Archivos con notch</div>
+              <div id="res-notch-list" class="res-lites-list"></div>
             </div>
 
             <div class="resultado-block hide" id="res-sim-block">

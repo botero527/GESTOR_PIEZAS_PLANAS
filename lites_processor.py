@@ -86,6 +86,9 @@ import time
 import uuid
 from pathlib import Path
 
+import ctypes
+from ctypes import wintypes
+
 import pythoncom
 import win32com.client
 import pywintypes
@@ -100,6 +103,8 @@ from dxf_processor import (
     COLOR_RED,
 )
 import compensacion
+import notch as geo_notch
+import arte as geo_arte
 
 COLOR_RESULTADO = 2        # amarillo (ACI) — usado en TODOS los resultados: lites, PC_1..PC_n, TAPA
 GAP_COMPARATIVO = 50.0       # separación (mm) entre piezas en el archivo comparativo
@@ -139,6 +144,66 @@ def tipo_pieza_simetrico(tipo_pieza):
 # generar su caché de tipos (falla en instalaciones/exe empaquetados),
 # mismo fix ya probado en producción en PipeMirror.
 DXF_TYPE = 65
+
+
+# ── Filtro de mensajes COM (IMessageFilter) ────────────────────────────
+# Cuando AutoCAD está ocupado contesta "intenta luego" (RPC_E_CALL_REJECTED,
+# "La llamada fue rechazada por el destinatario"). Sin filtro, esa respuesta
+# llega a Python como error en CUALQUIER llamada, incluso un simple `.Layer`
+# (en producción tumbó 10 de 32 procesos). Con el filtro registrado en el
+# hilo, COM reintenta solo. pywin32 no expone CoRegisterMessageFilter en
+# esta versión, así que el objeto COM se arma con ctypes.
+_WT = ctypes.WINFUNCTYPE
+_QI = _WT(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+_ADDREF = _WT(ctypes.c_ulong, ctypes.c_void_p)
+_HANDLE_IN = _WT(wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p)
+_RETRY = _WT(wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD)
+_PENDING = _WT(wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD)
+
+
+class _VtblFiltro(ctypes.Structure):
+    _fields_ = [("qi", _QI), ("addref", _ADDREF), ("release", _ADDREF),
+                ("handle_in", _HANDLE_IN), ("retry", _RETRY), ("pending", _PENDING)]
+
+
+class _ObjFiltro(ctypes.Structure):
+    _fields_ = [("vtbl", ctypes.POINTER(_VtblFiltro))]
+
+
+_IIDS_FILTRO = {bytes(pywintypes.IID(i)) for i in (
+    "{00000000-0000-0000-C000-000000000046}",  # IUnknown
+    "{00000016-0000-0000-C000-000000000046}",  # IMessageFilter
+)}
+REINTENTOS_COM = {"n": 0}  # cuántas veces AutoCAD dijo "ocupado" (para pruebas)
+
+
+def _qi(this, riid, ppv):
+    if ctypes.string_at(riid, 16) in _IIDS_FILTRO:
+        ppv[0] = this
+        return 0
+    ppv[0] = None
+    return -2147467262  # E_NOINTERFACE
+
+
+def _retry(this, tarea, ticks, tipo_rechazo):
+    if tipo_rechazo in (1, 2) and ticks < 60000:  # SERVERCALL_REJECTED/RETRYLATER, hasta 60 s
+        REINTENTOS_COM["n"] += 1
+        return 250  # volver a intentar en 250 ms
+    return 0xFFFFFFFF  # rendirse
+
+
+_VTBL_FILTRO = _VtblFiltro(_QI(_qi), _ADDREF(lambda this: 1), _ADDREF(lambda this: 1),
+                           _HANDLE_IN(lambda *a: 0), _RETRY(_retry), _PENDING(lambda *a: 2))
+_FILTRO = _ObjFiltro(ctypes.pointer(_VTBL_FILTRO))
+
+
+def _registrar_filtro_com():
+    """Registra el filtro en el hilo actual (STA). Si falla, siguen los reintentos manuales."""
+    try:
+        anterior = ctypes.c_void_p()
+        ctypes.windll.ole32.CoRegisterMessageFilter(ctypes.byref(_FILTRO), ctypes.byref(anterior))
+    except Exception:
+        pass
 
 
 def _retry_com(func, intentos=8, espera=0.5):
@@ -456,6 +521,172 @@ def _entidad_opcional_por_alias(doc, aliases, etiqueta):
     return _entidad_unica_por_alias(doc, aliases, etiqueta)
 
 
+# ── Notch ─────────────────────────────────────────────────────────────────
+
+LAYER_NOTCH = "NOTCH"
+COLOR_FUENTE_NOTCH = 3  # verde, como el notch que entregan dibujado
+
+
+def _notch_del_dibujo(doc):
+    """La polilínea ABIERTA del layer NOTCH, o None si el dibujo no trae notch.
+    Si hay más de una o está cerrada, error claro: hoy se soporta un notch."""
+    polis = [
+        e for e in _enumerar_msp_seguro(doc)
+        if e.ObjectName == "AcDbPolyline" and _nombre_layer(e).upper() == LAYER_NOTCH
+    ]
+    if not polis:
+        return None
+    if len(polis) > 1:
+        raise ValueError(
+            f"El layer NOTCH tiene {len(polis)} polilíneas y por ahora se soporta una sola. "
+            "Revisa el dibujo, bro."
+        )
+    if polis[0].Closed:
+        raise ValueError(
+            "La polilínea del NOTCH está cerrada: debe ser abierta, con sus dos puntas "
+            "pegadas al PERIMETRO."
+        )
+    return polis[0]
+
+
+def _vertices(entidad):
+    c = list(entidad.Coordinates)
+    return [(c[2 * k], c[2 * k + 1], entidad.GetBulge(k)) for k in range(len(c) // 2)]
+
+
+def _crear_polilinea_cerrada(doc, verts, layer, color):
+    plano = [v for x, y, _ in verts for v in (x, y)]
+    pl = _retry_com(lambda: doc.ModelSpace.AddLightWeightPolyline(
+        win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, plano)))
+    for k, (_, _, b) in enumerate(verts):
+        if b:
+            pl.SetBulge(k, b)
+    pl.Closed = True
+    _ensure_layer(doc, layer, color)  # sin esto el layer no existe y la entidad se queda en "0"
+    _apply_layer_color([pl], layer, color)
+    return pl
+
+
+def _limpiar_layers_prefijo(doc, prefijo):
+    """Borra lo dibujado en cualquier layer que empiece por `prefijo` (una sola pasada)."""
+    prefijo = prefijo.upper()
+    for e in _enumerar_msp_seguro(doc):
+        try:
+            if e.Layer.upper().startswith(prefijo):
+                e.Delete()
+        except Exception:
+            pass
+
+
+_CURVAS = {"AcDbPolyline", "AcDb2dPolyline", "AcDbLine", "AcDbArc", "AcDbCircle",
+           "AcDbSpline", "AcDbEllipse"}
+
+
+def _phantoms_del_dibujo(doc):
+    """Las polilíneas cerradas del layer PHANTOM (o sus alias). Cualquier otra
+    curva en ese layer (abierta, línea suelta, polilínea vieja) frena: el arte
+    necesita contornos cerrados, igual que en la app de artes."""
+    curvas = [
+        e for e in _enumerar_msp_seguro(doc)
+        if geo_arte.es_layer_phantom(_nombre_layer(e)) and e.ObjectName in _CURVAS
+    ]
+    malas = [e for e in curvas if e.ObjectName != "AcDbPolyline" or not e.Closed]
+    if malas:
+        raise ValueError(
+            f"El layer PHANTOM tiene {len(malas)} curva(s) que no son polilíneas cerradas "
+            "(abiertas, líneas sueltas o polilíneas viejas). Únelas/ciérralas (PEDIT o JOIN) "
+            "para poder crear el arte."
+        )
+    return curvas
+
+
+LAYER_GUNPORT_TECO = "TECOFLEX_GUNPORT"  # no empieza por GUN/GLU: no se confunde con el gunport
+
+
+def es_layer_gunport(nombre):
+    n = (nombre or "").strip().upper()
+    return n.startswith("GLU") or n.startswith("GUN")
+
+
+def _gunports_del_dibujo(doc):
+    """Los huecos del gunport (layer que empieza por GLU o GUN): círculos o
+    polilíneas cerradas. Cotas y textos de ese layer se ignoran; una curva abierta frena."""
+    curvas = [
+        e for e in _enumerar_msp_seguro(doc)
+        if es_layer_gunport(_nombre_layer(e)) and e.ObjectName in _CURVAS
+    ]
+    malas = [e for e in curvas
+             if not (e.ObjectName == "AcDbCircle" or (e.ObjectName == "AcDbPolyline" and e.Closed))]
+    if malas:
+        raise ValueError(
+            f"El layer del gunport tiene {len(malas)} curva(s) que no son círculos ni polilíneas "
+            "cerradas. Ciérralas (PEDIT o JOIN) para poder procesar."
+        )
+    return curvas
+
+
+def _archivos_abiertos_en_acad(acad):
+    """Rutas (normalizadas) de todos los dibujos abiertos en AutoCAD."""
+    rutas = set()
+    docs = _retry_cualquier_error(lambda: acad.Documents)
+    for i in range(_retry_cualquier_error(lambda: docs.Count)):
+        try:
+            rutas.add(os.path.normcase(os.path.abspath(
+                _retry_cualquier_error(lambda: docs.Item(i).FullName, intentos=4, espera=0.3))))
+        except Exception:
+            pass
+    return rutas
+
+
+def _nombres_de_salida(base, pieza, pieza_sim, posiciones, lites_con_notch, modo_accesorio,
+                       cantidad_pc, notch_accesorio, pu, hay_arte):
+    """Los nombres de archivo que va a escribir procesar_lites (mismas reglas que
+    el guardado de abajo: normal, simétrico, MAQ/UQ con notch, comparativo, arte)."""
+    piezas = [pieza] + ([pieza_sim] if pieza_sim else [])
+    # (código, prefijo con notch, ¿sale solo la versión con notch?)
+    codigos = [(str(p // 100), "MAQ" if p in lites_con_notch else None, False) for p in posiciones]
+    if modo_accesorio in ("PC", "PC_AL"):
+        pcs = [f"PC{i}" for i in range(1, cantidad_pc + 1)] if cantidad_pc > 1 else ["PC"]
+        codigos += [(c, "UQ" if notch_accesorio else None, notch_accesorio) for c in pcs]
+    if modo_accesorio in ("PC", "AL", "PC_AL"):
+        codigos.append(("9", "MAQ" if notch_accesorio else None, notch_accesorio))
+    if pu:
+        codigos.append(("PU", None, False))
+    nombres = [f"{base}{pieza}_comparativo.dxf"]
+    for codigo, prefijo_notch, solo_notch in codigos:
+        for pz in piezas:
+            if not solo_notch:
+                nombres.append(f"{base}{codigo}{pz}.dxf")
+            if prefijo_notch:
+                nombres.append(f"{prefijo_notch}{base}{codigo}{pz}.dxf")
+    if hay_arte:
+        nombres.append(f"ARTE{base}{pieza}.dwg")
+    return nombres
+
+
+def info_dibujo(acad_doc: dict) -> dict:
+    """Lo que la pantalla necesita saber del dibujo antes de preguntar: si trae
+    NOTCH y cuántos PHANTOM (arte automático: 1 = banda, 2 = banda + degradé)."""
+    pythoncom.CoInitialize()
+    _registrar_filtro_com()
+    _, doc = _get_live_doc(acad_doc)
+    # Un PHANTOM mal dibujado se avisa desde ya, no después de llenar todo el cajetín.
+    error_phantom = None
+    try:
+        n_phantom = len(_phantoms_del_dibujo(doc))
+    except ValueError as ex:
+        n_phantom, error_phantom = 0, str(ex)
+    error_gunport = None
+    try:
+        n_gunport = len(_gunports_del_dibujo(doc))
+    except ValueError as ex:
+        n_gunport, error_gunport = 0, str(ex)
+    return {"hay_notch": _notch_del_dibujo(doc) is not None,
+            "hay_phantom": n_phantom > 0 or bool(error_phantom), "n_phantom": n_phantom,
+            "error_phantom": error_phantom, "hay_gunport": n_gunport > 0, "n_gunport": n_gunport,
+            "error_gunport": error_gunport}
+
+
 # ── Proceso principal ─────────────────────────────────────────────────────
 
 def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
@@ -463,7 +694,9 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
                     tipo_pieza: str, carpeta_destino: str,
                     pieza_grande: bool = False, modo_accesorio: str = None,
                     cantidad_pc: int = 0, pacha: bool = False,
-                    pu: bool = False, simetria: bool = False) -> dict:
+                    pu: bool = False, simetria: bool = False,
+                    notch_accesorio: bool = False, arte_cajetin: dict = None,
+                    gunport_tecoflex: bool = False) -> dict:
     """
     lites: lista de dicts, uno por lite (posición 100, 200, 300...):
         {"posicion": 100, "tipo_cristal": "SODALIME_WHITE", "espesor": 8,
@@ -529,10 +762,35 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
         simétrico queda sin espejar), con el tipo de pieza par en el
         nombre (PARES_SIMETRIA, ej. 001 -> 002). El comparativo no cambia.
 
+    Notch (si el dibujo trae layer NOTCH, ver notch.py): cada lite con
+        Notch marcado (cfg["caja"]) sale DOS veces: normal y con notch. La
+        versión con notch se compensa igual, pero desde su fuente con el
+        notch aplicado (trim + fillet r3 + join). notch_accesorio=True hace
+        lo mismo con PC (hacia adentro) y TAPA (TAPA con notch = 2 mm más
+        hacia afuera que la normal). PU nunca lleva notch. Los archivos con
+        notch llevan "MAQ" delante del nombre, el PC "UQ".
+
+    Arte (si el dibujo trae layer PHANTOM, ver arte.py): se crea solo, sin
+        preguntar, en ARTE<base><pieza>.dwg. Contorno = TECOFLEX si hay tecoflex,
+        si no PERIMETRO; con notch, ese contorno con el notch (un solo arte). Con
+        Simetría es un solo arte con los dos códigos en el cajetín.
+        arte_cajetin: los datos del cajetín que llenó el usuario (lo vacío se
+        completa con los datos de la pieza, ver arte.valores_cajetin).
+
+    Gunport (layer que empieza por GLU o GUN, círculos o polilíneas cerradas):
+        el hueco va en TODAS las salidas, en el mismo layer de cada resultado.
+        Base B = el hueco dibujado; con gunport_tecoflex, B = hueco 3 mm más
+        grande (layer TECOFLEX_GUNPORT). Lites: B fijo. PC (todos): B +1 (crece).
+        TAPA de PC: B -1. TAPA AL / PC y AL: B -2. PU: B -10. Arte: B en PLANES.
+        (Reglas de PRUEBAS 6.dwg, confirmadas por Andrés 2026-11-23.)
+
+    PC / TAPA con notch (notch_accesorio): sale SOLO la versión con notch.
+    La TAPA con notch tiene el mismo tamaño que la normal.
+
     Devuelve:
         {"main_output", "archivos_lites", "comparativo_output",
-         "archivo_pc", "archivo_tapa", "archivo_pu", "archivos_simetricos",
-         "detalle", "warnings"}
+         "archivo_pc", "archivos_pc", "archivo_tapa", "archivo_pu", "archivos_simetricos",
+         "archivos_notch", "archivo_arte", "detalle_arte", "detalle", "warnings"}
     """
     if modo_accesorio in ("AL", "PC_AL") and not tiene_tecoflex:
         raise ValueError(
@@ -558,6 +816,7 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
             raise ValueError(f"Lite {cfg['posicion']}: con pintura hay que elegir Caso 1 o Caso 2.")
 
     pythoncom.CoInitialize()
+    _registrar_filtro_com()
     acad, doc = _get_live_doc(acad_doc)
     original_path = str(acad_doc.get("path", doc.FullName))
 
@@ -643,11 +902,162 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
     else:
         fuente_resto = base_resto
 
+    # ── Fuentes con notch (todas antes de offsetear, para frenar temprano) ──
+    notch_entity = _notch_del_dibujo(doc)
+    hay_notch = notch_entity is not None
+    if notch_accesorio and modo_accesorio in ("PC", "AL", "PC_AL") and not hay_notch:
+        raise ValueError("Marcaste notch en PC/AL, pero el dibujo no tiene layer NOTCH.")
+    notch_accesorio = notch_accesorio and modo_accesorio in ("PC", "AL", "PC_AL")
+    lites_con_notch = {cfg["posicion"] for cfg in lites if cfg.get("caja")} if hay_notch else set()
+    if not hay_notch and any(cfg.get("caja") for cfg in lites):
+        warnings.append(
+            "Hay lites con Notch marcado, pero el dibujo no tiene layer NOTCH: "
+            "solo se aplicó la compensación de notch, sin el recorte."
+        )
+
+    # Nombres y handles como texto desde ya: leerlos de AutoCAD más adelante,
+    # mientras guarda archivos, es donde aparecía "La llamada fue rechazada".
+    capa_perimetro = perimetro.Layer
+    capa_base_resto = base_resto.Layer
+    h_perimetro = perimetro.Handle
+    h_resto = fuente_resto.Handle
+
+    fuentes_notch = {}  # Handle de la fuente -> polilínea con el notch aplicado
+    capas_notch = {}    # Handle de la fuente -> nombre del layer de su versión con notch
+    # Tecoflex -> base cruda de la que sale. Con notch, el tecoflex sigue el borde
+    # real del vidrio: primero se recorta el notch en la base cruda y DESPUÉS se
+    # hacen los 3 mm (el notch también se corre 3 mm). Regla de Andrés 2026-11-23.
+    origen_teco = {}
+    if tiene_tecoflex:
+        origen_teco[tecoflex_100_entity.Handle] = perimetro
+        if hay_offset:
+            origen_teco[fuente_resto.Handle] = offset_entity
+
+    def _con_notch(fuente):
+        """La fuente con el notch aplicado (se calcula una vez por fuente)."""
+        clave = fuente.Handle
+        if clave not in fuentes_notch:
+            capa = fuente.Layer
+            capas_notch[clave] = f"NOTCH_{capa}"
+            if clave in origen_teco:
+                cruda_n = _con_notch(origen_teco[clave])
+                try:
+                    res = _offset_entity(cruda_n, -3.0)
+                except Exception as ex:
+                    raise ValueError(f"Notch: no se pudo hacer el tecoflex de 3 mm sobre la pieza con notch ({ex}).")
+                _ensure_layer(doc, capas_notch[clave], COLOR_FUENTE_NOTCH)
+                _apply_layer_color(res, capas_notch[clave], COLOR_FUENTE_NOTCH)
+                fuentes_notch[clave] = res[0]
+                return fuentes_notch[clave]
+            try:
+                verts = geo_notch.fuente_con_notch(
+                    _vertices(fuente), _vertices(notch_entity), nombre_fuente=capa
+                )
+            except geo_notch.NotchError as ex:
+                raise ValueError(f"Notch: {ex}")
+            fuentes_notch[clave] = _crear_polilinea_cerrada(doc, verts, capas_notch[clave], COLOR_FUENTE_NOTCH)
+        return fuentes_notch[clave]
+
+    if hay_notch:
+        _limpiar_layers_prefijo(doc, "NOTCH_")
+        for pos in lites_con_notch:
+            _con_notch(fuente_100 if pos == 100 else fuente_resto)
+        if notch_accesorio:
+            _con_notch(perimetro if modo_accesorio in ("AL", "PC_AL") else fuente_resto)
+            if modo_accesorio in ("PC", "PC_AL"):
+                _con_notch(fuente_resto)
+
+    # ── Gunport: base B de cada hueco (con tecoflex, 3 mm más grande) ─────────
+    gunports = _gunports_del_dibujo(doc)
+    _limpiar_layer(doc, LAYER_GUNPORT_TECO)
+    bases_gunport = []
+    if gunports and gunport_tecoflex:
+        _ensure_layer(doc, LAYER_GUNPORT_TECO, COLOR_RED)
+        for g in gunports:
+            try:
+                res = _offset_outward(g, 3.0)
+            except Exception as ex:
+                raise RuntimeError(f"Tecoflex del gunport falló: {ex}")
+            _apply_layer_color(res, LAYER_GUNPORT_TECO, COLOR_RED)
+            bases_gunport.append(res[0])
+    else:
+        bases_gunport = list(gunports)
+    for b in bases_gunport:
+        lo, hi = b.GetBoundingBox()
+        if not (mn[0] < lo[0] and mn[1] < lo[1] and hi[0] < mx[0] and hi[1] < mx[1]):
+            warnings.append("Gunport: hay un hueco que se sale del PERIMETRO. Revisa el dibujo.")
+
+    def _agregar_gunport(layer, delta):
+        """Pone el hueco de cada gunport en el layer del resultado (así va en su
+        archivo, espejo y comparativo). delta > 0: el hueco crece; < 0: se achica."""
+        for b in bases_gunport:
+            if delta > 0:
+                ents = _offset_outward(b, delta)
+            elif delta < 0:
+                ents = _offset_entity(b, -abs(delta))
+            else:
+                ents = [b.Copy()]
+            _apply_layer_color(ents, layer, COLOR_RESULTADO)
+
+    # ── Arte (si hay PHANTOM): se valida aquí, antes de los offsets, para frenar
+    #    temprano; el archivo se crea al final, en una copia aparte.
+    plan_arte = None
+    phantoms = _phantoms_del_dibujo(doc)
+    if phantoms:
+        if not geo_arte.ruta_cajetin():
+            raise ValueError(
+                "El dibujo trae PHANTOM (arte automático) pero no se encontró el DWG de "
+                "cajetines (LAYERS Y CAJETINES 1.dwg) en la red. Revisa la conexión a la red."
+            )
+        contorno_arte = tecoflex_100_entity if tiene_tecoflex else perimetro
+        if hay_notch:
+            contorno_arte = _con_notch(contorno_arte)
+        try:
+            val = geo_arte.validar_phantoms(_vertices(contorno_arte), [_vertices(p) for p in phantoms])
+        except geo_arte.ArteError as ex:
+            raise ValueError(f"Arte: {ex}")
+        orden = [val["afuera"]] + ([val["adentro"]] if val["adentro"] is not None else [])
+        plan_arte = {
+            "h_contorno": contorno_arte.Handle,
+            "h_phantoms": [phantoms[i].Handle for i in orden],
+            "h_logos": [e.Handle for e in _enumerar_msp_seguro(doc)
+                        if geo_arte.es_layer_logo(_nombre_layer(e))],
+            "h_gunport": [b.Handle for b in bases_gunport],
+            "contorno": ("TECOFLEX" if tiene_tecoflex else "PERIMETRO") + (" con notch" if hay_notch else ""),
+            "degrade": val["degrade"],
+            "gap": val["gap"],
+        }
+        warnings.extend(f"Arte: {a}" for a in val["avisos"])
+        radios = geo_arte.radios_menores(_vertices(perimetro))
+        if radios:
+            warnings.append(
+                f"Arte: el PERIMETRO tiene radios menores a {geo_arte.RADIO_MIN:g} mm "
+                f"(mínimo {radios[0]} mm). El arte se creó igual."
+            )
+
+    # ── Archivos de salida abiertos en AutoCAD: AutoCAD no deja reemplazarlos
+    #    ("Error saving the document") y antes eso salía como aviso al final, con
+    #    el archivo sin crear. Se frena aquí, antes de calcular nada. No se cierran
+    #    solos: pueden tener trabajo del usuario.
+    abiertos = _archivos_abiertos_en_acad(acad)
+    en_uso = [
+        n for n in _nombres_de_salida(
+            f"{codigo_vehiculo}{version}{letra}", tipo_pieza, tipo_pieza_sim,
+            [cfg["posicion"] for cfg in lites], lites_con_notch, modo_accesorio,
+            cantidad_pc, notch_accesorio, pu, plan_arte is not None)
+        if os.path.normcase(os.path.join(carpeta_destino, n)) in abiertos
+    ]
+    if en_uso:
+        raise ValueError(
+            "Estos archivos de salida están abiertos en AutoCAD y no se pueden reemplazar: "
+            + ", ".join(en_uso) + ". Ciérralos en AutoCAD y vuelve a procesar."
+        )
+
     def _nombre_base(pos):
         """El nombre real del layer PERIMETRO/OFFSET (o sus alias) que le
         toca a este lite — usado para elegir qué capa base copiar en el
         comparativo."""
-        return perimetro.Layer if pos == 100 else base_resto.Layer
+        return capa_perimetro if pos == 100 else capa_base_resto
 
     def _nombre_tecoflex(pos):
         """El layer TECOFLEX que le corresponde a este lite para el
@@ -688,13 +1098,29 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
             )
 
         _apply_layer_color(resultado_ents, layer_resultado, COLOR_RESULTADO)
+        _agregar_gunport(layer_resultado, 0)  # en los lites el hueco queda fijo
+
+        # Con notch: misma compensación, pero desde la fuente con el notch aplicado.
+        layer_notch = None
+        if pos in lites_con_notch:
+            fuente_n = _con_notch(fuente)
+            layer_notch = f"{layer_resultado}_NOTCH"
+            _ensure_layer(doc, layer_notch, COLOR_RESULTADO)
+            if comp["aplica"] and comp["valor"] > 0:
+                notch_ents = _offset_outward(fuente_n, comp["valor"])
+            else:
+                notch_ents = [fuente_n.Copy()]
+            _apply_layer_color(notch_ents, layer_notch, COLOR_RESULTADO)
+            _agregar_gunport(layer_notch, 0)
 
         resultados_por_lite.append({
             "posicion": pos,
             "compensacion_mm": comp["valor"],
             "layer_resultado": layer_resultado,
+            "layer_notch": layer_notch,
             "base_layer_name": _nombre_base(pos),
             "tecoflex_layer_name": _nombre_tecoflex(pos),
+            "fuente_notch_layer": capas_notch[fuente.Handle] if layer_notch else None,
             # Caso 1 (solo con pintura): mismo resultado, archivo espejado.
             "espejar": bool(cfg.get("pintura")) and cfg.get("caso") == 1,
         })
@@ -732,7 +1158,25 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
             except Exception as ex:
                 raise RuntimeError(f"PC_{i} (offset {dist}mm) falló: {ex}")
             _apply_layer_color(resultado_pc, layer_pc, COLOR_RESULTADO)
+            _agregar_gunport(layer_pc, 1.0)  # PC: el hueco crece 1 mm
             layers_pc.append(layer_pc)
+
+    # PC con notch: la misma escalera hacia adentro, desde la fuente del resto con notch.
+    layers_pc_notch = []
+    if notch_accesorio and layers_pc:
+        fuente_n = _con_notch(fuente_resto)
+        for i, total in enumerate(totales_pc, start=1):
+            layer_pc = f"PC_{i}_NOTCH"
+            dist = (total - 3) if tiene_tecoflex else total
+            _ensure_layer(doc, layer_pc, COLOR_RESULTADO)
+            _limpiar_layer(doc, layer_pc)
+            try:
+                resultado_pc = _offset_entity(fuente_n, -abs(dist))
+            except Exception as ex:
+                raise RuntimeError(f"PC_{i} con notch (offset {dist}mm) falló: {ex}")
+            _apply_layer_color(resultado_pc, layer_pc, COLOR_RESULTADO)
+            _agregar_gunport(layer_pc, 1.0)
+            layers_pc_notch.append(layer_pc)
 
     # ── TAPA (siempre que se eligió PC, AL o PC_AL) ───────────────────────
     # La fórmula depende del modo de accesorio (regla nueva, no tiene nada
@@ -753,6 +1197,22 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
         else:
             tapa_ents = _offset_outward(fuente_resto, 1.0)
         _apply_layer_color(tapa_ents, layer_tapa, COLOR_RESULTADO)
+        _agregar_gunport(layer_tapa, -2.0 if tapa_es_al else -1.0)  # TAPA AL -2, TAPA de PC -1
+
+    # TAPA con notch: la MISMA fórmula y tamaño que la normal, desde la fuente con
+    # notch (antes iba 2 mm más; Andrés 2026-11-23). AL: PERIMETRO con notch;
+    # PC: fuente del resto con notch + 1.
+    layer_tapa_notch = None
+    if notch_accesorio and layer_tapa:
+        layer_tapa_notch = "TAPA_NOTCH"
+        _ensure_layer(doc, layer_tapa_notch, COLOR_RESULTADO)
+        _limpiar_layer(doc, layer_tapa_notch)
+        if tapa_es_al:
+            tapa_notch_ents = [_con_notch(perimetro).Copy()]
+        else:
+            tapa_notch_ents = _offset_outward(_con_notch(fuente_resto), 1.0)
+        _apply_layer_color(tapa_notch_ents, layer_tapa_notch, COLOR_RESULTADO)
+        _agregar_gunport(layer_tapa_notch, -2.0 if tapa_es_al else -1.0)
 
     # ── PU (independiente de PC/AL/PC_AL) ─────────────────────────────────
     # 10mm hacia AFUERA de "la fuente del resto" (fuente_resto), el mismo
@@ -769,6 +1229,7 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
         except Exception as ex:
             raise RuntimeError(f"PU (offset 10mm) falló: {ex}")
         _apply_layer_color(pu_ents, layer_pu, COLOR_RESULTADO)
+        _agregar_gunport(layer_pu, -10.0)  # PU: el hueco se cierra 10 mm
 
     # ── Guardar archivo principal (todo junto, como hoy) ─────────────────
     # Si esto falla, se corta TODO el proceso acá mismo: generar los
@@ -789,15 +1250,27 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
     # lite Caso 1) = sin espejar.
     archivos_simetricos = []
 
-    def _guardar_simetrico(etiqueta, codigo, layers, espejar_normal):
+    def _guardar_simetrico(etiqueta, codigo, layers, espejar_normal, prefijo=""):
         if not tipo_pieza_sim:
             return
-        destino_sim = str(Path(carpeta_destino) / f"{nombre_base}{codigo}{tipo_pieza_sim}.dxf")
+        destino_sim = str(Path(carpeta_destino) / f"{prefijo}{nombre_base}{codigo}{tipo_pieza_sim}.dxf")
         try:
             _guardar_solo_layers(acad, original_path, destino_sim, layers, espejar=not espejar_normal)
             archivos_simetricos.append({"etiqueta": etiqueta, "ruta": destino_sim})
         except Exception as ex:
             warnings.append(f"{etiqueta} simétrico: no se pudo guardar: {ex}")
+
+    # Versión con notch: mismo nombre con "MAQ" delante ("UQ" para el PC).
+    archivos_notch = []
+
+    def _guardar_notch(etiqueta, prefijo, codigo, layers, espejar):
+        destino_n = str(Path(carpeta_destino) / f"{prefijo}{nombre_base}{codigo}{tipo_pieza}.dxf")
+        try:
+            _guardar_solo_layers(acad, original_path, destino_n, layers, espejar=espejar)
+            archivos_notch.append({"etiqueta": etiqueta, "ruta": destino_n})
+        except Exception as ex:
+            warnings.append(f"{etiqueta}: no se pudo guardar el archivo con notch: {ex}")
+        _guardar_simetrico(etiqueta, codigo, layers, espejar, prefijo=prefijo)
 
     # ── Archivos independientes por lite (SOLO el resultado, centrado) ────
     archivos_lites = []
@@ -815,6 +1288,8 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
                 f"Lite {pos}: no se pudo guardar el archivo independiente: {ex}"
             )
         _guardar_simetrico(str(pos), digito_pos, {info["layer_resultado"]}, info["espejar"])
+        if info["layer_notch"]:
+            _guardar_notch(f"{pos} NOTCH", "MAQ", digito_pos, {info["layer_notch"]}, info["espejar"])
 
     # ── Archivo comparativo: TODO lo fabricado (lites + PC + TAPA + PU) ───
     slots = [
@@ -826,28 +1301,52 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
         }
         for info in resultados_por_lite
     ]
-    if layers_pc:
+    # PC / TAPA con notch: solo se fabrica la versión con notch (va abajo).
+    if layers_pc and not layers_pc_notch:
         slots.append({
             "etiqueta": "PC",
-            "base_layer_name": base_resto.Layer,
+            "base_layer_name": capa_base_resto,
             "tecoflex_layer_name": tecoflex_resto_layer,
             "layers_resultado": list(layers_pc),
         })
-    if layer_tapa:
+    if layer_tapa and not layer_tapa_notch:
         # TAPA de AL es copia de PERIMETRO -> se compara contra PERIMETRO;
         # TAPA de PC sale de la fuente del resto -> se compara contra esa.
         slots.append({
             "etiqueta": "TAPA",
-            "base_layer_name": perimetro.Layer if tapa_es_al else base_resto.Layer,
+            "base_layer_name": capa_perimetro if tapa_es_al else capa_base_resto,
             "tecoflex_layer_name": None if tapa_es_al else tecoflex_resto_layer,
             "layers_resultado": [layer_tapa],
         })
     if layer_pu:
         slots.append({
             "etiqueta": "PU",
-            "base_layer_name": base_resto.Layer,
+            "base_layer_name": capa_base_resto,
             "tecoflex_layer_name": tecoflex_resto_layer,
             "layers_resultado": [layer_pu],
+        })
+    # Con notch: cada uno al lado de su fuente con notch (lo verde), para revisar el recorte.
+    for info in resultados_por_lite:
+        if info["layer_notch"]:
+            slots.append({
+                "etiqueta": f"LITE {info['posicion']} NOTCH",
+                "base_layer_name": info["base_layer_name"],
+                "tecoflex_layer_name": info["fuente_notch_layer"],
+                "layers_resultado": [info["layer_notch"]],
+            })
+    if layers_pc_notch:
+        slots.append({
+            "etiqueta": "PC NOTCH",
+            "base_layer_name": capa_base_resto,
+            "tecoflex_layer_name": capas_notch[h_resto],
+            "layers_resultado": list(layers_pc_notch),
+        })
+    if layer_tapa_notch:
+        slots.append({
+            "etiqueta": "TAPA NOTCH",
+            "base_layer_name": capa_perimetro if tapa_es_al else capa_base_resto,
+            "tecoflex_layer_name": capas_notch[h_perimetro if tapa_es_al else h_resto],
+            "layers_resultado": [layer_tapa_notch],
         })
 
     comparativo_output = None
@@ -862,21 +1361,34 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
     # ── Archivo PC (SOLO los layers PC_1..PC_n, sin TAPA, espejado) ───────
     # En el nombre, donde va el dígito de posición, para PC va literal "PC".
     # Este es el único archivo que se guarda invertido horizontalmente.
+    # Con más de 1 PC, cada PC_i va en su propio archivo: "PC1", "PC2"... en
+    # vez de "PC" (con 1 solo PC el nombre queda como siempre).
     archivo_pc = None
+    archivos_pc = []
     if modo_accesorio in ("PC", "PC_AL"):
-        try:
-            fname = f"{nombre_base}PC{tipo_pieza}.dxf"
-            destino = str(Path(carpeta_destino) / fname)
-            _guardar_solo_layers(acad, original_path, destino, set(layers_pc), espejar=True)
-            archivo_pc = destino
-        except Exception as ex:
-            warnings.append(f"No se pudo crear el archivo PC: {ex}")
-        _guardar_simetrico("PC", "PC", set(layers_pc), True)
+        varios = len(layers_pc) > 1
+        for i, layer_pc in enumerate(layers_pc, start=1):
+            codigo = f"PC{i}" if varios else "PC"
+            if layers_pc_notch:
+                # Con notch sale SOLO el PC con notch (Andrés 2026-11-23).
+                _guardar_notch(f"{codigo} NOTCH", "UQ", codigo, {layers_pc_notch[i - 1]}, True)
+                continue
+            try:
+                destino = str(Path(carpeta_destino) / f"{nombre_base}{codigo}{tipo_pieza}.dxf")
+                _guardar_solo_layers(acad, original_path, destino, {layer_pc}, espejar=True)
+                archivos_pc.append(destino)
+            except Exception as ex:
+                warnings.append(f"No se pudo crear el archivo {codigo}: {ex}")
+            _guardar_simetrico(codigo, codigo, {layer_pc}, True)
+        archivo_pc = archivos_pc[0] if archivos_pc else None
 
     # ── Archivo TAPA (SOLO el layer TAPA, centrado) ───────────────────────
     # En el nombre, donde va el dígito de posición, para TAPA va literal "9".
     archivo_tapa = None
-    if layer_tapa:
+    if layer_tapa_notch:
+        # Con notch sale SOLO la TAPA con notch (mismo tamaño que la normal).
+        _guardar_notch("TAPA NOTCH", "MAQ", "9", {layer_tapa_notch}, False)
+    elif layer_tapa:
         try:
             fname = f"{nombre_base}9{tipo_pieza}.dxf"
             destino = str(Path(carpeta_destino) / fname)
@@ -899,14 +1411,39 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
             warnings.append(f"No se pudo crear el archivo PU: {ex}")
         _guardar_simetrico("PU", "PU", {layer_pu}, False)
 
+    # ── Arte (ARTE<base><pieza>.dwg): un solo arte, aun con simetría (el
+    #    cajetín lleva los dos códigos de pieza).
+    archivo_arte = None
+    detalle_arte = None
+    if plan_arte:
+        destino = str(Path(carpeta_destino) / f"ARTE{nombre_base}{tipo_pieza}.dwg")
+        valores = geo_arte.valores_cajetin(arte_cajetin, codigo_vehiculo, version, tipo_pieza,
+                                           tipo_pieza_sim)
+        try:
+            detalle_arte = geo_arte.crear_arte(
+                acad, original_path, destino,
+                plan_arte["h_contorno"], plan_arte["h_phantoms"], plan_arte["h_logos"],
+                contorno_queda_en_perimetro=tiene_tecoflex, valores=valores,
+                h_gunport=plan_arte["h_gunport"],
+            )
+            archivo_arte = destino
+            warnings.extend(f"Arte: {a}" for a in detalle_arte.pop("avisos", []))
+            detalle_arte.update({k: plan_arte[k] for k in ("contorno", "degrade", "gap")})
+        except Exception as ex:
+            warnings.append(f"ARTE: no se pudo crear el arte: {ex}")
+
     return {
         "main_output": main_output,
         "archivos_lites": archivos_lites,
         "comparativo_output": comparativo_output,
         "archivo_pc": archivo_pc,
+        "archivos_pc": archivos_pc,
         "archivo_tapa": archivo_tapa,
         "archivo_pu": archivo_pu,
         "archivos_simetricos": archivos_simetricos,
+        "archivos_notch": archivos_notch,
+        "archivo_arte": archivo_arte,
+        "detalle_arte": detalle_arte,
         "detalle": detalle,
         "warnings": warnings,
     }
@@ -1005,13 +1542,18 @@ def _guardar_solo_layers(acad, original_path, destino_dxf, layers_a_conservar, e
 
     layers_conservar = {n.upper() for n in layers_a_conservar}
 
+    # Si no se puede leer el layer de una entidad, se corta el archivo con
+    # error: borrarla "por si acaso" podía guardar un DXF sin su resultado.
     to_delete = []
     for e in _enumerar_msp_seguro(copia_doc):
         try:
-            layer = e.Layer.upper()
-        except Exception:
-            to_delete.append(e)
-            continue
+            layer = _retry_cualquier_error(lambda: e.Layer, intentos=5, espera=0.3).upper()
+        except Exception as ex:
+            try:
+                _retry_com(lambda: copia_doc.Close(False))
+            except Exception:
+                pass
+            raise RuntimeError(f"AutoCAD no dejó leer el dibujo para filtrar layers: {ex}")
         if layer not in layers_conservar:
             to_delete.append(e)
 

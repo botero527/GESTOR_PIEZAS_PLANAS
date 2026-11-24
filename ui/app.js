@@ -188,7 +188,11 @@ function impactAt(el, colorRGB) {
 
 // ── Estado del wizard ─────────────────────────────────────────────────
 
-const STEP_ORDER = ["file", "tecoflex", "datos", "tabla", "accesorio"];
+// El paso "arte" (cajetín) solo existe si el dibujo trae PHANTOM.
+const PASOS_BASE = ["file", "tecoflex", "datos", "tabla", "accesorio"];
+function stepOrder() {
+  return state.hayPhantom ? [...PASOS_BASE, "arte"] : PASOS_BASE;
+}
 
 // Pares LH/RH del tipo de pieza — misma tabla que MODULO_5 (_PARES_SIMETRIA).
 // Solo se usa en pantalla para avisar y mostrar el nombre; el backend valida igual.
@@ -210,8 +214,14 @@ const state = {
   pacha: null,
   piezaGrande: false,    // ya no se pregunta: siempre pequeña
   simetria: false,
+  hayNotch: false,       // el dibujo trae layer NOTCH (se averigua al escoger el archivo)
+  notchAccesorio: null,  // true | false | null — solo se pregunta si hayNotch
+  hayGunport: false,     // el dibujo trae gunport (layer GLU…/GUN…)
+  gunportTecoflex: null, // true | false | null — solo se pregunta si hayGunport
+  hayPhantom: false,     // el dibujo trae PHANTOM: arte automático + paso del cajetín
+  nPhantom: 0,           // 1 = banda, 2 = banda + degradé
   modoAccesorio: null,   // "PC" | "AL" | "PC_AL" | null
-  pu: null,              // true | false | null — independiente de PC/AL
+  pu: true,              // todas las piezas llevan PU (ya no se pregunta)
   cantidadPc: 1,
   cantidadLites: 1,
   codigoVehiculo: "",
@@ -233,8 +243,20 @@ function resetState() {
   state.pacha = null;
   state.piezaGrande = false;
   state.simetria = false;
+  state.hayNotch = false;
+  state.notchAccesorio = null;
+  marcarPhantom(false, 0);
+  liberarReserva();  // un vitro reservado y no usado vuelve a quedar libre
+  // Quien dibuja suele ser el mismo en la siguiente pieza: DIBUJO y REVISADO se conservan.
+  camposCajetin().forEach((inp) => {
+    if (!["DIBUJO", "REVISADO"].includes(inp.dataset.campo)) { inp.value = ""; delete inp.dataset.auto; }
+    inp.classList.remove("campo-falta");
+  });
+  document.getElementById("file-error").classList.add("hide");
   state.modoAccesorio = null;
-  state.pu = null;
+  state.pu = true;
+  state.hayGunport = false;
+  state.gunportTecoflex = null;
   state.cantidadPc = 1;
   state.cantidadLites = 1;
   state.codigoVehiculo = "";
@@ -256,7 +278,7 @@ function resetState() {
   document.getElementById("folder-text").textContent = "Sin carpeta seleccionada";
   document.getElementById("btn-datos-next").disabled = false;
   document.querySelectorAll("#btn-accesorio-pc, #btn-accesorio-al, " +
-    "#btn-accesorio-pcal, #btn-pu-si, #btn-pu-no, #btn-pacha-si, #btn-pacha-no")
+    "#btn-accesorio-pcal, #btn-glu-si, #btn-glu-no, #btn-pacha-si, #btn-pacha-no, #btn-notch-acc-si, #btn-notch-acc-no")
     .forEach((b) => b.classList.remove("selected"));
   document.getElementById("pacha-pregunta").classList.add("hide");
   document.getElementById("accesorio-pc-cantidad").classList.add("hide");
@@ -267,7 +289,7 @@ function resetState() {
 // ── Navegación entre pasos ───────────────────────────────────────────
 
 function goStep(name, direction) {
-  direction = direction || (STEP_ORDER.indexOf(name) >= STEP_ORDER.indexOf(currentStep) ? "fwd" : "back");
+  direction = direction || (stepOrder().indexOf(name) >= stepOrder().indexOf(currentStep) ? "fwd" : "back");
   // Tiempo real que el usuario pasó en la pantalla que está dejando —
   // sirve para ver en qué paso del wizard se traba la gente (ej. la
   // tabla de lites con muchas posiciones). No bloquea la navegación:
@@ -293,14 +315,15 @@ function goStep(name, direction) {
 
 function updateStepper(name) {
   const stepper = document.getElementById("stepper");
-  const idx = STEP_ORDER.indexOf(name);
+  const orden = stepOrder();
+  const idx = orden.indexOf(name);
   if (idx === -1) {
     stepper.style.opacity = "0.35";
   } else {
     stepper.style.opacity = "1";
   }
   document.querySelectorAll(".step-dot").forEach((dot) => {
-    const dotIdx = STEP_ORDER.indexOf(dot.dataset.dot);
+    const dotIdx = orden.indexOf(dot.dataset.dot);
     dot.classList.toggle("active", dotIdx === idx);
     dot.classList.toggle("done", idx !== -1 && dotIdx < idx);
   });
@@ -316,8 +339,9 @@ function updateBackButton(name) {
 }
 
 document.getElementById("btn-back").addEventListener("click", () => {
-  const idx = STEP_ORDER.indexOf(currentStep);
-  if (idx > 0) goStep(STEP_ORDER[idx - 1], "back");
+  const orden = stepOrder();
+  const idx = orden.indexOf(currentStep);
+  if (idx > 0) goStep(orden[idx - 1], "back");
 });
 
 // ── Splash ────────────────────────────────────────────────────────────
@@ -391,9 +415,33 @@ async function refreshDocs() {
 }
 
 document.getElementById("btn-refresh-docs").addEventListener("click", refreshDocs);
-document.getElementById("btn-file-next").addEventListener("click", (ev) => {
+document.getElementById("btn-file-next").addEventListener("click", async (ev) => {
   if (!state.documento) return;
   impactAt(ev.currentTarget, "46,134,193");
+  // Si el dibujo trae layer NOTCH se muestran las opciones de notch más adelante.
+  const info = await callApi("info_dibujo", state.documento);
+  // PHANTOM mal dibujado: se dice ya, no después de llenar todo el cajetín.
+  const fileError = document.getElementById("file-error");
+  if (info && info.ok && (info.error_phantom || info.error_gunport)) {
+    fileError.textContent = info.error_phantom ? `Arte: ${info.error_phantom}` : `Gunport: ${info.error_gunport}`;
+    fileError.classList.remove("hide");
+    // Después del await, ev.currentTarget ya es null: se usa el botón directo.
+    impactAt(document.getElementById("btn-file-next"), "217,48,37");
+    return;
+  }
+  fileError.classList.add("hide");
+  marcarPhantom(!!(info && info.ok && info.hay_phantom), (info && info.n_phantom) || 0);
+  state.hayNotch = !!(info && info.ok && info.hay_notch);
+  document.getElementById("notch-aviso").classList.toggle("hide", !state.hayNotch);
+  document.getElementById("accesorio-notch").classList.toggle("hide", !state.hayNotch);
+  // Cada archivo se responde de cero: no arrastrar la respuesta de otro dibujo.
+  state.notchAccesorio = state.hayNotch ? null : false;
+  document.querySelectorAll("#btn-notch-acc-si, #btn-notch-acc-no").forEach((b) => b.classList.remove("selected"));
+  state.hayGunport = !!(info && info.ok && info.hay_gunport);
+  state.gunportTecoflex = null;
+  document.getElementById("accesorio-gunport").classList.toggle("hide", !state.hayGunport);
+  document.querySelectorAll("#btn-glu-si, #btn-glu-no").forEach((b) => b.classList.remove("selected"));
+  actualizarPreviewNombre();
   goStep("tecoflex", "fwd");
 });
 
@@ -451,7 +499,9 @@ function actualizarPreviewNombre() {
   }
   const base = `${veh}${ver}${let_}`;
   preview.textContent =
-    `Lite 100 → ${base}1${pieza}.dxf   ·   Lite 200 → ${base}2${pieza}.dxf   ·   TAPA → ${base}9${pieza}.dxf   ·   PC → ${base}PC${pieza}.dxf`;
+    `Lite 100 → ${base}1${pieza}.dxf   ·   Lite 200 → ${base}2${pieza}.dxf   ·   TAPA → ${base}9${pieza}.dxf   ·   PC → ${base}PC${pieza}.dxf (varios: ${base}PC1${pieza}.dxf, PC2…)` +
+    (state.hayNotch ? `   ·   Con notch → MAQ${base}1${pieza}.dxf · UQ${base}PC${pieza}.dxf` : "") +
+    (state.hayPhantom ? `   ·   Arte → ARTE${base}${pieza}.dwg` : "");
 }
 
 // Vista previa del nombre simétrico, o aviso si el tipo de pieza no tiene par.
@@ -749,7 +799,8 @@ function prepararPasoAccesorio() {
 function actualizarBotonAccesorio() {
   const btn = document.getElementById("btn-procesar");
   const cantidadOk = Number.isInteger(state.cantidadPc) && state.cantidadPc >= 1;
-  const puRespondido = state.pu === true || state.pu === false;
+  // Con gunport hay que responder si lleva tecoflex (PU ya no se pregunta: siempre sale).
+  const puRespondido = !state.hayGunport || state.gunportTecoflex === true || state.gunportTecoflex === false;
 
   let accesorioOk;
   if (state.modoAccesorio === "PC") {
@@ -761,8 +812,28 @@ function actualizarBotonAccesorio() {
   } else {
     accesorioOk = false;
   }
-  btn.disabled = !(accesorioOk && puRespondido);
+  // Con layer NOTCH en el dibujo hay que responder si el PC/AL lleva notch.
+  const notchOk = !state.hayNotch || state.notchAccesorio === true || state.notchAccesorio === false;
+  btn.disabled = !(accesorioOk && puRespondido && notchOk);
+  // Con PHANTOM todavía falta el cajetín: el botón lleva al paso del arte.
+  btn.innerHTML = state.hayPhantom ? "Continuar al arte &rarr;" : "&#9881; Procesar";
 }
+
+document.getElementById("btn-notch-acc-si").addEventListener("click", (ev) => {
+  state.notchAccesorio = true;
+  document.getElementById("btn-notch-acc-no").classList.remove("selected");
+  ev.currentTarget.classList.add("selected");
+  impactAt(ev.currentTarget, "61,220,74");
+  actualizarBotonAccesorio();
+});
+
+document.getElementById("btn-notch-acc-no").addEventListener("click", (ev) => {
+  state.notchAccesorio = false;
+  document.getElementById("btn-notch-acc-si").classList.remove("selected");
+  ev.currentTarget.classList.add("selected");
+  impactAt(ev.currentTarget, "46,134,193");
+  actualizarBotonAccesorio();
+});
 
 document.getElementById("btn-accesorio-pc").addEventListener("click", (ev) => {
   state.modoAccesorio = "PC";
@@ -799,19 +870,14 @@ document.getElementById("btn-accesorio-pcal").addEventListener("click", (ev) => 
   actualizarBotonAccesorio();
 });
 
-document.getElementById("btn-pu-si").addEventListener("click", (ev) => {
-  state.pu = true;
-  document.querySelectorAll("#btn-pu-si, #btn-pu-no").forEach((b) => b.classList.remove("selected"));
-  ev.currentTarget.classList.add("selected");
-  impactAt(ev.currentTarget, "46,134,193");
-  actualizarBotonAccesorio();
-});
-document.getElementById("btn-pu-no").addEventListener("click", (ev) => {
-  state.pu = false;
-  document.querySelectorAll("#btn-pu-si, #btn-pu-no").forEach((b) => b.classList.remove("selected"));
-  ev.currentTarget.classList.add("selected");
-  impactAt(ev.currentTarget, "100,116,139");
-  actualizarBotonAccesorio();
+[["btn-glu-si", true], ["btn-glu-no", false]].forEach(([id, valor]) => {
+  document.getElementById(id).addEventListener("click", (ev) => {
+    state.gunportTecoflex = valor;
+    document.querySelectorAll("#btn-glu-si, #btn-glu-no").forEach((b) => b.classList.remove("selected"));
+    ev.currentTarget.classList.add("selected");
+    impactAt(ev.currentTarget, valor ? "30,142,62" : "100,116,139");
+    actualizarBotonAccesorio();
+  });
 });
 
 document.getElementById("in-cantidad-pc").addEventListener("input", (ev) => {
@@ -848,8 +914,175 @@ function detenerCicloProcesando() {
   cicloProcesando = null;
 }
 
-document.getElementById("btn-procesar").addEventListener("click", async (ev) => {
+document.getElementById("btn-procesar").addEventListener("click", (ev) => {
   impactAt(ev.currentTarget, "46,134,193");
+  if (state.hayPhantom) {
+    prepararPasoArte();
+    goStep("arte", "fwd");
+    return;
+  }
+  procesar();
+});
+
+// ── Paso: arte y cajetín (solo con PHANTOM) ───────────────────────────
+// Mismas reglas del cajetín de la app de artes: lo "auto" se llena con los
+// datos de la pieza y se puede corregir; lo que el usuario escribe no se pisa.
+
+function camposCajetin() {
+  return document.querySelectorAll("#cajetin-grid input[data-campo]");
+}
+function campoCajetin(campo) {
+  return document.querySelector(`#cajetin-grid input[data-campo="${campo}"]`);
+}
+function marcarPhantom(hay, n) {
+  state.hayPhantom = hay;
+  state.nPhantom = n;
+  document.getElementById("line-arte").classList.toggle("hide", !hay);
+  document.querySelector('.step-dot[data-dot="arte"]').classList.toggle("hide", !hay);
+  if (!hay) liberarReserva();  // sin arte no hay para qué tener un vitro reservado
+}
+// Pone un valor sugerido solo si el campo está vacío o todavía tiene la sugerencia anterior.
+function sugerir(campo, valor) {
+  const inp = campoCajetin(campo);
+  if (!inp.value.trim() || inp.value === inp.dataset.auto) {
+    inp.value = valor;
+    inp.dataset.auto = valor;
+  }
+}
+function hoyCajetin() {
+  const d = new Date();
+  return `${String(d.getDate()).padStart(2, "0")}.${String(d.getMonth() + 1).padStart(2, "0")}.${d.getFullYear()}`;
+}
+
+function prepararPasoArte() {
+  const par = state.simetria ? parSimetrico(state.tipoPieza) : null;
+  sugerir("NAGS", state.codigoVehiculo);
+  sugerir("VERSION", state.version);
+  sugerir("PIEZA", par ? `${state.tipoPieza} / ${par}` : state.tipoPieza);
+  sugerir("COD PLANO", `${state.codigoVehiculo} ${state.version} ${state.tipoPieza}` + (par ? `-${par}` : ""));
+  sugerir("FECHA", hoyCajetin());
+  sugerir("REVISADO", "Santiago P.");
+  sugerir("MEDIDAS", "Milimetros");
+  sugerir("VISTA", "Interna");
+  sugerir("ESCALA", "1:1");
+
+  const contorno = (state.tieneTecoflex ? "TECOFLEX" : "PERIMETRO") + (state.hayNotch ? " con el notch" : "");
+  const banda = state.nPhantom >= 2 ? "banda + degradé (2 PHANTOM)" : "banda sin degradé (1 PHANTOM)";
+  const base = `${state.codigoVehiculo}${state.version}${state.letra}`;
+  document.getElementById("arte-resumen").innerHTML =
+    `&#127912; Este dibujo trae <b>PHANTOM</b>: se crea el arte solo — ${banda}, desde el <b>${contorno}</b>. ` +
+    `Sale <b>ARTE${base}${state.tipoPieza}.dwg</b>` + (par ? ` (uno solo, con las piezas ${state.tipoPieza} y ${par} en el cajetín).` : ".");
+  const primero = ["DIBUJO", "VEHICULO"].map(campoCajetin).find((i) => !i.value.trim());
+  setTimeout(() => (primero || campoCajetin("VITRO")).focus(), 350);
+}
+
+campoCajetin("VEHICULO").addEventListener("input", (ev) => {
+  const m = ev.currentTarget.value.match(/\b(19|20)\d{2}\b/);
+  if (m) sugerir("MODELO", m[0]);
+});
+camposCajetin().forEach((inp) => inp.addEventListener("input", () => inp.classList.remove("campo-falta")));
+
+document.getElementById("btn-arte-procesar").addEventListener("click", (ev) => {
+  const falta = ["DIBUJO", "VEHICULO"].map(campoCajetin).filter((i) => !i.value.trim());
+  falta.forEach((i) => i.classList.add("campo-falta"));
+  if (falta.length) {
+    falta[0].focus();
+    impactAt(ev.currentTarget, "217,48,37");
+    return;
+  }
+  impactAt(ev.currentTarget, "46,134,193");
+  procesar();
+});
+
+// ── Vitro / malla: reserva en la base de la app de artes ─────────────
+
+const asig = { tipo: "G", reserva: null, vitrosEditado: false };
+
+function pintarAsignacion() {
+  const hay = !!asig.reserva;
+  document.getElementById("asig-form").classList.toggle("hide", hay);
+  document.getElementById("asig-resultado").classList.toggle("hide", !hay);
+  ["VITRO", "MALLA"].forEach((c) => {
+    const inp = campoCajetin(c);
+    inp.readOnly = hay;
+    if (hay) inp.value = c === "VITRO" ? asig.reserva.vitro : asig.reserva.malla;
+  });
+  const cod = document.getElementById("asig-codigos");
+  cod.innerHTML = "";
+  if (hay) {
+    const chips = [...asig.reserva.vitros.map((v) => ["Vitro", v]),
+                   ...asig.reserva.grandes.map((m) => ["Malla G", m]),
+                   ...asig.reserva.pequenas.map((m) => ["Malla P", m])];
+    chips.forEach(([et, c]) => {
+      const s = document.createElement("span");
+      s.className = "asig-chip";
+      s.innerHTML = `<small></small>`;
+      s.querySelector("small").textContent = et;
+      s.appendChild(document.createTextNode(c));
+      cod.appendChild(s);
+    });
+  }
+}
+function notaAsig(texto, error) {
+  const n = document.getElementById("asig-nota");
+  n.textContent = texto;
+  n.classList.toggle("error", !!error);
+}
+async function liberarReserva() {
+  if (!asig.reserva) return;
+  asig.reserva = null;
+  ["VITRO", "MALLA"].forEach((c) => { campoCajetin(c).value = ""; });
+  pintarAsignacion();
+  await callApi("cancelar_reserva");
+}
+
+document.querySelectorAll("#asig-tipo .seg-btn").forEach((b) => b.addEventListener("click", () => {
+  asig.tipo = b.dataset.tipo;
+  document.querySelectorAll("#asig-tipo .seg-btn").forEach((x) => x.classList.toggle("selected", x === b));
+}));
+// Los vitros siguen a las mallas (uno por malla) hasta que el usuario los cambie a mano.
+document.getElementById("asig-n-mallas").addEventListener("input", (ev) => {
+  if (!asig.vitrosEditado) document.getElementById("asig-n-vitros").value = ev.currentTarget.value;
+});
+document.getElementById("asig-n-vitros").addEventListener("input", () => { asig.vitrosEditado = true; });
+
+document.getElementById("btn-asignar").addEventListener("click", async (ev) => {
+  const btn = ev.currentTarget;
+  const nM = parseInt(document.getElementById("asig-n-mallas").value, 10) || 0;
+  const nV = parseInt(document.getElementById("asig-n-vitros").value, 10) || 0;
+  if (nM + nV <= 0 || nM < 0 || nV < 0 || nM > 20 || nV > 20) {
+    notaAsig("Pon entre 0 y 20 de cada uno, y al menos 1 vitro o 1 malla.", true);
+    impactAt(btn, "217,48,37");
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = "Asignando…";
+  const r = await callApi("reservar_vitro_malla", nV, asig.tipo === "G" ? nM : 0, asig.tipo === "P" ? nM : 0);
+  btn.disabled = false;
+  btn.textContent = "Asignar";
+  if (!r || !r.ok) {
+    notaAsig(`No se pudo asignar: ${(r && r.error) || "sin respuesta"}`, true);
+    impactAt(btn, "217,48,37");
+    return;
+  }
+  asig.reserva = r;
+  pintarAsignacion();
+  notaAsig("Reservados para ti: nadie más los puede tomar. Se confirman (ASIGNADO) cuando el arte quede guardado.");
+  impactAt(btn, "30,142,62");
+});
+
+document.getElementById("btn-asig-cambiar").addEventListener("click", async () => {
+  await liberarReserva();
+  notaAsig("Liberados (quedan reciclables). Elige de nuevo y dale Asignar.");
+});
+
+function datosCajetin() {
+  const out = {};
+  camposCajetin().forEach((inp) => { out[inp.dataset.campo] = inp.value.trim(); });
+  return out;
+}
+
+async function procesar() {
   goStep("procesando", "fwd");
   iniciarCicloProcesando();
 
@@ -860,8 +1093,10 @@ document.getElementById("btn-procesar").addEventListener("click", async (ev) => 
     pieza_grande: !!state.piezaGrande,
     modo_accesorio: state.modoAccesorio,
     cantidad_pc: (state.modoAccesorio === "PC" || state.modoAccesorio === "PC_AL") ? state.cantidadPc : 0,
-    pu: !!state.pu,
+    pu: true,
+    gunport_tecoflex: !!state.hayGunport && !!state.gunportTecoflex,
     simetria: !!state.simetria,
+    notch_accesorio: !!state.hayNotch && !!state.notchAccesorio,
     lites: state.lites.map((l) => ({
       posicion: l.posicion,
       tipo_cristal: l.tipo_cristal,
@@ -875,6 +1110,7 @@ document.getElementById("btn-procesar").addEventListener("click", async (ev) => 
     letra: state.letra,
     tipo_pieza: state.tipoPieza,
     carpeta_destino: state.carpetaDestino,
+    arte_cajetin: state.hayPhantom ? datosCajetin() : null,
   };
 
   const r = await callApi("procesar", payload);
@@ -885,7 +1121,7 @@ document.getElementById("btn-procesar").addEventListener("click", async (ev) => 
   } else {
     mostrarResultadoOk(r);
   }
-});
+}
 
 function mostrarResultadoOk(r) {
   document.getElementById("resultado-ok").classList.remove("hide");
@@ -902,9 +1138,11 @@ function mostrarResultadoOk(r) {
   }
 
   const pcRow = document.getElementById("res-pc-row");
-  if (r.archivo_pc) {
+  // Con varios PC sale un archivo por cada uno (PC1, PC2...).
+  const archivosPc = (r.archivos_pc && r.archivos_pc.length) ? r.archivos_pc : (r.archivo_pc ? [r.archivo_pc] : []);
+  if (archivosPc.length) {
     pcRow.classList.remove("hide");
-    document.getElementById("res-pc").textContent = nombreArchivo(r.archivo_pc);
+    document.getElementById("res-pc").textContent = archivosPc.map(nombreArchivo).join("  ·  ");
   } else {
     pcRow.classList.add("hide");
   }
@@ -923,6 +1161,30 @@ function mostrarResultadoOk(r) {
     document.getElementById("res-pu").textContent = nombreArchivo(r.archivo_pu);
   } else {
     puRow.classList.add("hide");
+  }
+
+  const arteRow = document.getElementById("res-arte-row");
+  if (r.archivo_arte) {
+    const d = r.detalle_arte || {};
+    const como = [d.contorno, d.degrade ? `degradé ${d.pepas} pepas` : "sin degradé",
+                  d.segundos != null ? `${d.segundos} s` : null].filter(Boolean).join(" · ");
+    arteRow.classList.remove("hide");
+    document.getElementById("res-arte").textContent = `${nombreArchivo(r.archivo_arte)}  (${como})`;
+  } else {
+    arteRow.classList.add("hide");
+  }
+
+  const asigRow = document.getElementById("res-asig-row");
+  if (r.asignacion) {
+    // Ya quedaron ASIGNADO en la base: la reserva de esta pantalla terminó.
+    asigRow.classList.remove("hide");
+    document.getElementById("res-asig").textContent =
+      [r.asignacion.vitro, r.asignacion.malla].filter(Boolean).join("  ·  ");
+    asig.reserva = null;
+    pintarAsignacion();
+    notaAsig("Los números quedan reservados al asignar y se confirman cuando el arte queda guardado. Si cambias o sales, se liberan.");
+  } else {
+    asigRow.classList.add("hide");
   }
 
   const litesList = document.getElementById("res-lites-list");
@@ -951,6 +1213,19 @@ function mostrarResultadoOk(r) {
     simList.appendChild(chip);
   });
   simBlock.classList.toggle("hide", !simList.children.length);
+
+  const notchBlock = document.getElementById("res-notch-block");
+  const notchList = document.getElementById("res-notch-list");
+  notchList.innerHTML = "";
+  (r.archivos_notch || []).forEach((item) => {
+    const chip = document.createElement("div");
+    chip.className = "res-lite-chip";
+    chip.innerHTML = `<span class="chip-pos"></span><span></span>`;
+    chip.querySelector(".chip-pos").textContent = item.etiqueta;
+    chip.querySelector("span:last-child").textContent = nombreArchivo(item.ruta);
+    notchList.appendChild(chip);
+  });
+  notchBlock.classList.toggle("hide", !notchList.children.length);
 
   const detalleBody = document.getElementById("res-detalle-body");
   detalleBody.innerHTML = "";
@@ -1011,7 +1286,8 @@ document.getElementById("btn-procesar-otro").addEventListener("click", () => {
 });
 
 document.getElementById("btn-error-volver").addEventListener("click", () => {
-  goStep("accesorio", "back");
+  const orden = stepOrder();
+  goStep(orden[orden.length - 1], "back");
 });
 document.getElementById("btn-error-reset").addEventListener("click", () => {
   resetState();

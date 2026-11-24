@@ -18,6 +18,7 @@ import sys
 
 import webview
 
+import asignacion
 import tracking
 from api import Api
 
@@ -80,7 +81,9 @@ class WindowApi(Api):
     def on_closing(self):
         """Enganchado a window.events.closing — cubre la X del titlebar
         propio, Alt+F4 y close_app(). Cierra la sesión de tracking (mejor
-        esfuerzo: si falla, no bloquea el cierre de la app)."""
+        esfuerzo: si falla, no bloquea el cierre de la app). Si quedó un
+        vitro/malla reservado sin usar, se libera (reciclable)."""
+        self.cancelar_reserva()
         tracking.cerrar_sesion(self._sesion_id)
 
 
@@ -89,6 +92,12 @@ def _arrancar_tracking(api):
     webview.start(func=...) más abajo) — así el tracking nunca bloquea ni
     retrasa que la UI aparezca, aunque Azure SQL esté lento o inalcanzable."""
     tracking.limpiar_huerfanas()
+    # Mismo arranque que la app de artes: reservas PENDIENTE de hace más de 30 min
+    # (app cerrada a la fuerza) vuelven a quedar libres. Mejor esfuerzo.
+    try:
+        asignacion.limpiar_pendientes_huerfanos(minutos=30)
+    except Exception:
+        pass
     equipo = f"{socket.gethostname()}\\{getpass.getuser()}"
     api._sesion_id = tracking.abrir_sesion(equipo)
     tracking.iniciar_latido(api._sesion_id)
