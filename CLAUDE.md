@@ -135,6 +135,11 @@ el mismo dibujo. Se crea **sin preguntar** si hay layer `PHANTOM` (alias `BANDA 
 
 ## COM
 
+- **Siempre dinámico**: `dxf_processor` desactiva al importar las clases de la caché tipada de pywin32
+  (`gencache.GetClassForCLSID = lambda clsid: None`) y conecta con `dynamic.Dispatch`. Si un PC tiene
+  `gen_py` de AutoCAD, sin esto las entidades llegan como `IAcadEntity` sin `.Closed` (falló en
+  producción el 2026-12-11). Para probarlo: `scratchpad\validar_todo.py` genera la caché en una carpeta
+  aislada y valida todo con ella activa.
 - `_registrar_filtro_com()` registra un **IMessageFilter** (hecho con `ctypes`: pywin32 3.14 no trae
   `CoRegisterMessageFilter`) justo después de `CoInitialize`: reintenta cada 250 ms (hasta 60 s) las
   llamadas que AutoCAD rechaza por estar ocupado (`RPC_E_CALL_REJECTED`, "La llamada fue rechazada
