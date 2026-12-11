@@ -3,7 +3,17 @@ import time
 
 import pythoncom
 import win32com.client
+import win32com.client.dynamic
+from win32com.client import gencache as _gencache
 from pathlib import Path
+
+# La app trabaja SIEMPRE con COM dinámico (late binding). Si el PC tiene la caché tipada
+# de pywin32 para AutoCAD (gen_py, la crea cualquier programa que use EnsureDispatch),
+# pywin32 envuelve cada objeto con su clase tipada, también al recorrer colecciones, y
+# las entidades llegan como IAcadEntity sin .Closed/.Coordinates/.Radius: así falló en
+# producción el 2026-12-11. Sin clases de la caché, todo vuelve a ser dinámico. Solo
+# afecta a este proceso.
+_gencache.GetClassForCLSID = lambda clsid: None
 
 
 COLOR_RED    = 1   # TECOFLEX
@@ -12,6 +22,16 @@ COLOR_BLUE   = 5   # PC_2
 
 
 # ── Conexión ──────────────────────────────────────────────────────────────────
+
+def _app_dinamica(obj):
+    """AutoCAD SIEMPRE con despacho dinámico (late binding). Si en el PC existe la
+    caché tipada de pywin32 (gen_py, la crea cualquier programa que use EnsureDispatch),
+    win32com.client.Dispatch entrega objetos tipados y las entidades llegan como
+    IAcadEntity genérico, sin .Closed/.Coordinates/.Radius: así reventó en producción
+    (2026-12-11). Con dynamic.Dispatch todo lo que sale de aquí sigue siendo dinámico."""
+    ole = getattr(obj, "_oleobj_", obj)
+    return win32com.client.dynamic.Dispatch(ole.QueryInterface(pythoncom.IID_IDispatch))
+
 
 def get_all_open_documents() -> list:
     """
@@ -49,7 +69,7 @@ def get_all_open_documents() -> list:
             try:
                 raw  = rot.GetObject(moniker)
                 disp = raw.QueryInterface(pythoncom.IID_IDispatch)
-                app  = win32com.client.Dispatch(disp)
+                app  = _app_dinamica(disp)
                 _    = app.Documents.Count
                 _harvest_app(app)
             except Exception:
@@ -59,7 +79,7 @@ def get_all_open_documents() -> list:
 
     # Estrategia 2: GetActiveObject fallback
     try:
-        app = win32com.client.GetActiveObject("AutoCAD.Application")
+        app = _app_dinamica(pythoncom.GetActiveObject("AutoCAD.Application"))
         _harvest_app(app)
     except Exception:
         pass
