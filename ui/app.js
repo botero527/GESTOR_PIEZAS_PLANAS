@@ -961,7 +961,7 @@ function prepararPasoArte() {
   sugerir("PIEZA", par ? `${state.tipoPieza} / ${par}` : state.tipoPieza);
   sugerir("COD PLANO", `${state.codigoVehiculo} ${state.version} ${state.tipoPieza}` + (par ? `-${par}` : ""));
   sugerir("FECHA", hoyCajetin());
-  sugerir("REVISADO", "Santiago P.");
+  sugerir("REVISADO", "Laura Piña");
   sugerir("MEDIDAS", "Milimetros");
   sugerir("VISTA", "Interna");
   sugerir("ESCALA", "1:1");

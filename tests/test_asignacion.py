@@ -112,11 +112,12 @@ def test_huerfanos_igual_que_la_app_de_artes(macro):
 
 
 def test_confirmar_desde_cajetin_usa_el_mapeo_de_la_app_de_artes(macro):
-    """Mismo mapeo que agp_web.arte_iniciar: version=MODELO, cod_vehiculo=NAGS, responsable=DIBUJO."""
+    """Mismo mapeo que agp_web.arte_iniciar: version=VERSION (no el año; corregido 2026-12-18),
+    cod_vehiculo=NAGS, responsable=DIBUJO."""
     reserva = RESERVAS[0]
     caj = {"VEHICULO": "BUS MARCOPOLO G8 2026", "MODELO": "2026", "PIEZA": "001 / 002", "NAGS": "1890",
            "COD PLANO": "1890 000 001-002", "DIBUJO": "A. BOTERO", "VERSION": "000"}
-    a, _ = correr(macro, {}, lambda m: m.confirmar(reserva, **DATOS))
+    a, _ = correr(macro, {}, lambda m: m.confirmar(reserva, **dict(DATOS, version="000")))
     b, _ = correr(asignacion, {}, lambda m: m.confirmar_desde_cajetin(reserva, caj, DATOS["ruta_archivo"]))
     assert a == b
 

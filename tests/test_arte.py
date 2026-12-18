@@ -166,7 +166,7 @@ def test_cajetin_se_completa_con_los_datos_de_la_pieza():
     assert v["NAGS"] == "1890" and v["VERSION"] == "000" and v["PIEZA"] == "001"
     assert v["COD PLANO"] == "1890 000 001"
     assert v["MODELO"] == "2026" and v["FECHA"] == "06.11.2026"
-    assert v["REVISADO"] == "Santiago P." and v["VISTA"] == "Interna" and v["ESCALA"] == "1:1"
+    assert v["REVISADO"] == "Laura Piña" and v["VISTA"] == "Interna" and v["ESCALA"] == "1:1"
     assert v["VITRO"] == "" and v["MALLA"] == ""
 
 

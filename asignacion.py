@@ -284,7 +284,7 @@ def confirmar_desde_cajetin(reserva, cajetin, ruta_arte):
     return confirmar(
         reserva,
         vehiculo=c.get("VEHICULO", ""),
-        version=c.get("MODELO", ""),
+        version=c.get("VERSION", ""),
         pieza=c.get("PIEZA", ""),
         cod_vehiculo=c.get("NAGS", ""),
         cod_completo=c.get("COD PLANO", ""),

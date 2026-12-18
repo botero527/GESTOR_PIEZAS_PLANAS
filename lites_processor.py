@@ -470,6 +470,60 @@ def _enumerar_msp_seguro(doc, intentos=6, espera=0.3):
     )
 
 
+def _layer_que_usa_la_app(nombre):
+    n = (nombre or "").strip().upper()
+    return (n in ALIAS_PERIMETRO or n in ALIAS_OFFSET or n == LAYER_NOTCH
+            or geo_arte.es_layer_phantom(n) or es_layer_gunport(n))
+
+
+def _convertir_polilineas_viejas(doc):
+    """Cambia las polilíneas viejas (POLYLINE / AcDb2dPolyline) de los layers que usa la
+    app por polilíneas livianas idénticas (lo mismo que CONVERTPOLY). Muchos dibujos
+    llegan así y la app solo leía las livianas: decía "no se encontró el layer
+    PERIMETRO" aunque estaba (RE 1915 003 030 A, 2026-12-18). Las suavizadas (fit/spline)
+    o fuera del plano XY no se tocan: frenan con un mensaje claro."""
+    convertidas = 0
+    for e in _enumerar_msp_seguro(doc):
+        try:
+            if e.ObjectName != "AcDb2dPolyline" or not _layer_que_usa_la_app(_nombre_layer(e)):
+                continue
+        except Exception:
+            continue
+        capa = e.Layer
+        if e.Type != 0:
+            raise ValueError(
+                f"La polilínea del layer {capa} es curva suavizada (fit/spline). Quítale el "
+                "suavizado en AutoCAD (PEDIT → Decurve) y vuelve a procesar."
+            )
+        normal = list(e.Normal)
+        if abs(normal[0]) > 1e-9 or abs(normal[1]) > 1e-9 or normal[2] < 0:
+            raise ValueError(
+                f"La polilínea del layer {capa} no está en el plano XY (está girada o volteada). "
+                "Revísala en AutoCAD (UCS universal) y vuelve a procesar."
+            )
+        c = list(e.Coordinates)
+        n = len(c) // 3
+        verts = [(c[3 * k], c[3 * k + 1], e.GetBulge(k)) for k in range(n)]
+        plano = [v for x, y, _ in verts for v in (x, y)]
+        pl = _retry_com(lambda: doc.ModelSpace.AddLightWeightPolyline(
+            win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, plano)))
+        for k, (_, _, b) in enumerate(verts):
+            if b:
+                pl.SetBulge(k, b)
+        pl.Closed = bool(e.Closed)
+        pl.Elevation = e.Elevation
+        pl.Layer = capa
+        pl.color = e.color
+        e.Delete()
+        convertidas += 1
+    return convertidas
+
+
+def _es_poli_cerrada(e):
+    """Polilínea cerrada, liviana o vieja (las viejas se convierten antes de procesar)."""
+    return e.ObjectName in ("AcDbPolyline", "AcDb2dPolyline") and bool(e.Closed)
+
+
 def _closed_polyline_por_alias(doc, aliases):
     """Todas las polilíneas cerradas cuyo layer coincide (sin distinguir
     mayúsculas) con alguno de los nombres en `aliases`."""
@@ -493,9 +547,22 @@ def _entidad_unica_por_alias(doc, aliases, etiqueta):
     entidades = _closed_polyline_por_alias(doc, aliases)
     nombres = "/".join(sorted(aliases))
     if not entidades:
+        # Decir qué hay en ese layer en vez de un "no se encontró" que confunde
+        # (el layer puede existir con líneas sueltas, una spline o una polilínea 3D).
+        tipos = {}
+        for e in _enumerar_msp_seguro(doc):
+            if _nombre_layer(e).upper() in aliases:
+                t = e.ObjectName.replace("AcDb", "")
+                tipos[t] = tipos.get(t, 0) + 1
+        if tipos:
+            hay = ", ".join(f"{n} {t}" for t, n in tipos.items())
+            raise ValueError(
+                f"El layer '{nombres}' existe pero no tiene una polilínea cerrada: tiene {hay}. "
+                "Únelo en una sola polilínea cerrada (JOIN o PEDIT → Unir) y vuelve a procesar."
+            )
         raise ValueError(
-            f"No se encontró el layer '{nombres}' en el archivo.\n"
-            f"Verifica que el layer se llame exactamente así."
+            f"No se encontró nada dibujado en el layer '{nombres}' (en el espacio modelo).\n"
+            f"Verifica que la pieza esté en ese layer y no en el espacio papel."
         )
     if len(entidades) > 1:
         raise ValueError(
@@ -532,7 +599,8 @@ def _notch_del_dibujo(doc):
     Si hay más de una o está cerrada, error claro: hoy se soporta un notch."""
     polis = [
         e for e in _enumerar_msp_seguro(doc)
-        if e.ObjectName == "AcDbPolyline" and _nombre_layer(e).upper() == LAYER_NOTCH
+        # La vieja (AcDb2dPolyline) cuenta para el paso 1; procesar_lites la convierte antes.
+        if e.ObjectName in ("AcDbPolyline", "AcDb2dPolyline") and _nombre_layer(e).upper() == LAYER_NOTCH
     ]
     if not polis:
         return None
@@ -590,7 +658,7 @@ def _phantoms_del_dibujo(doc):
         e for e in _enumerar_msp_seguro(doc)
         if geo_arte.es_layer_phantom(_nombre_layer(e)) and e.ObjectName in _CURVAS
     ]
-    malas = [e for e in curvas if e.ObjectName != "AcDbPolyline" or not e.Closed]
+    malas = [e for e in curvas if not _es_poli_cerrada(e)]
     if malas:
         raise ValueError(
             f"El layer PHANTOM tiene {len(malas)} curva(s) que no son polilíneas cerradas "
@@ -616,7 +684,7 @@ def _gunports_del_dibujo(doc):
         if es_layer_gunport(_nombre_layer(e)) and e.ObjectName in _CURVAS
     ]
     malas = [e for e in curvas
-             if not (e.ObjectName == "AcDbCircle" or (e.ObjectName == "AcDbPolyline" and e.Closed))]
+             if not (e.ObjectName == "AcDbCircle" or _es_poli_cerrada(e))]
     if malas:
         raise ValueError(
             f"El layer del gunport tiene {len(malas)} curva(s) que no son círculos ni polilíneas "
@@ -837,6 +905,7 @@ def procesar_lites(acad_doc: dict, tiene_tecoflex: bool, lites: list,
     _verificar_carpeta_escribible(original_path, "Archivo principal", es_carpeta=False)
     _verificar_carpeta_escribible(carpeta_destino, "Carpeta de destino", es_carpeta=True)
 
+    convertidas = _convertir_polilineas_viejas(doc)
     perimetro = _entidad_unica_por_alias(doc, ALIAS_PERIMETRO, "PERIMETRO")
     offset_entity = _entidad_opcional_por_alias(doc, ALIAS_OFFSET, "OFFSET")
     hay_offset = offset_entity is not None

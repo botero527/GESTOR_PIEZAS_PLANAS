@@ -54,7 +54,7 @@ _CAJETIN_RED = (r"\\192.168.2.37\ingenieria\PRODUCCION\AGP PLANOS TECNICOS\Users
 
 CAMPOS_CAJETIN = ["DIBUJO", "VEHICULO", "MODELO", "COD PLANO", "NAGS", "VERSION", "PIEZA",
                   "VITRO", "MALLA", "FECHA", "REVISADO", "MEDIDAS", "VISTA", "ESCALA"]
-DEFAULTS_CAJETIN = {"REVISADO": "Santiago P.", "MEDIDAS": "Milimetros", "VISTA": "Interna",
+DEFAULTS_CAJETIN = {"REVISADO": "Laura Piña", "MEDIDAS": "Milimetros", "VISTA": "Interna",
                     "ESCALA": "1:1"}
 
 
